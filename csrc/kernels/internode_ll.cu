@@ -769,6 +769,26 @@ __forceinline__ __device__ void decode_and_accumulate(uint32_t* ld_buffer, float
     }
 }
 
+// Decode bf16 data from TMA buffer into fp32 raw values without applying weight.
+// Used by the post-expert-norm path to inspect raw values before normalization.
+template <int kNumRecvUnrolls>
+__forceinline__ __device__ void decode_raw_bf16(uint32_t* ld_buffer, float* raw_values) {
+    #pragma unroll
+    for (int k = 0; k < kNumRecvUnrolls * 4; ++ k) {
+        auto bf16_pack = *reinterpret_cast<__nv_bfloat162*>(ld_buffer + k);
+        raw_values[k * 2 + 0] = static_cast<float>(bf16_pack.x);
+        raw_values[k * 2 + 1] = static_cast<float>(bf16_pack.y);
+    }
+}
+
+// Warp-level sum reduction across all 32 lanes.
+__forceinline__ __device__ float warp_reduce_sum_f32(float val) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        val += __shfl_xor_sync(0xffffffff, val, offset);
+    return val;
+}
+
 template <bool kUseLogFMT, int kHidden, int kNumMaxTopk, int kNumMaxUnrolls>
 __global__
 __launch_bounds__(1024, 1)
@@ -785,7 +805,8 @@ combine_overlappable(void* combined_x,
         int num_experts, int rank, int num_ranks,
         int num_warp_groups, int num_warps_per_group,
         int phases, bool zero_copy,
-        uint32_t* src_signals, uint32_t src_signal_expect_value) {
+        uint32_t* src_signals, uint32_t src_signal_expect_value,
+        const float* norm_weight, float norm_eps) {
     const auto sm_id = __shfl_sync(0xffffffff, static_cast<int>(blockIdx.x), 0);
     const auto num_sms = __shfl_sync(0xffffffff, static_cast<int>(gridDim.x), 0);
     const auto thread_id = static_cast<int>(threadIdx.x);
@@ -1062,7 +1083,13 @@ combine_overlappable(void* combined_x,
         constexpr int kNumBF16PerWarpBytes = 32 * kNumRecvUnrolls * kNumElemsPerInt4 * 2;
         constexpr int kNumLogFMTPerWarpBytes = kNumBF16PerWarpBytes / 16 * 10;
         constexpr int kNumDivisionBytes = kNumDivisions * sizeof(uint32_t);
-        constexpr int kNumBytesPerGroup = kNumStages * kNumTMABufferBytes + kHidden * 2 + kNumStages * kNumDivisionBytes * 3;
+        // fp32 elements each reduction warp processes
+        constexpr int kElemsPerWarp = kNumRecvUnrolls * 8;
+        // Max decode warps for this hidden size
+        constexpr int kMaxDecodeWarps = kHidden / kElemsPerWarp;
+        // Extra SMEM for cross-warp RMS reduction: one float per decode warp
+        constexpr int kNumRmsShmBytes = kMaxDecodeWarps * sizeof(float);
+        constexpr int kNumBytesPerGroup = kNumStages * kNumTMABufferBytes + kHidden * 2 + kNumStages * kNumDivisionBytes * 3 + kNumRmsShmBytes;
 
         // Reallocate shared memory
         const auto smem_group_buffer = smem_buffer + kNumBytesPerGroup * group_idx;
@@ -1076,6 +1103,22 @@ combine_overlappable(void* combined_x,
         auto log_amax_buffers  = PatternVisitor([=](const int& i) { return reinterpret_cast<float*>(smem_group_ptr + i * kNumDivisionBytes); });
         auto log_amin_buffers  = PatternVisitor([=](const int& i) { return reinterpret_cast<float*>(smem_group_ptr + kNumStages * kNumDivisionBytes + i * kNumDivisionBytes); });
         auto cast_info_buffers = PatternVisitor([=](const int& i) { return reinterpret_cast<int*>  (smem_group_ptr + kNumStages * kNumDivisionBytes * 2 + i * kNumDivisionBytes); });
+
+        // SMEM for cross-warp RMS reduction (used when norm_weight != nullptr)
+        auto smem_rms = reinterpret_cast<float*>(smem_group_ptr + kNumStages * kNumDivisionBytes * 3);
+
+        // Preload norm gamma into registers (only for reduction warps, not TMA warp)
+        const bool do_norm = (norm_weight != nullptr);
+        const int my_elem_start = decode_warp_idx * kElemsPerWarp;
+        float gamma_regs[kElemsPerWarp];
+        if (do_norm and decode_warp_idx < num_decode_warps) {
+            #pragma unroll
+            for (int k = 0; k < kElemsPerWarp; ++ k)
+                gamma_regs[k] = norm_weight[my_elem_start + k];
+        }
+        // Barrier ID for reduction-warp-only sync (avoid conflicts with group_idx+1 at line ~1111)
+        const int rms_barrier_id = 8 + group_idx;
+        const int num_reduction_threads = num_decode_warps * 32;
 
         uint32_t tma_phase = 0;
         EP_STATIC_ASSERT(kNumStages < 32, "Too many stages");
@@ -1092,7 +1135,7 @@ combine_overlappable(void* combined_x,
         int stage_idx = 0, topk_idx_by_lane = 0;
         EP_STATIC_ASSERT(kNumMaxTopk <= 32, "Invalid number of topks");
         if (decode_warp_idx == num_decode_warps) {
-            // TMA load warp
+            // TMA load warp (unchanged — norm doesn't affect the load path)
             for (int token_idx = sm_id + num_sms * group_idx; token_idx < num_combined_tokens; token_idx += num_sms * num_groups) {
                 if (lane_id < num_topk)
                     topk_idx_by_lane = static_cast<int>(__ldg(topk_idx + token_idx * num_topk + lane_id));
@@ -1140,6 +1183,7 @@ combine_overlappable(void* combined_x,
 
                     mbarrier_wait<true>(full_barriers[stage_idx], tma_phase, stage_idx);
                     if constexpr (kUseLogFMT) {
+                        // LogFMT path: norm not yet supported, use original decode_and_accumulate
                         const auto& info = cast_info_buffers[stage_idx][decode_warp_idx];
                         bool enable_cast = info & 1;
                         int num_casted_prefix = info >> 1;
@@ -1149,7 +1193,42 @@ combine_overlappable(void* combined_x,
                             reinterpret_cast<uint32_t*>(tma_ld_buffers[stage_idx] + tma_offset + (enable_cast ? kNumLogFMTPerWarpBytes : kNumBF16PerWarpBytes) / 32 * lane_id),
                             combined_values, log_amax_buffers[stage_idx][division_idx], log_amin_buffers[stage_idx][division_idx], enable_cast, topk_weight
                         );
+                    } else if (do_norm) {
+                        // Per-expert RMSNorm path (bf16 only, non-LogFMT)
+                        int tma_offset = kNumBF16PerWarpBytes * decode_warp_idx;
+                        auto ld_ptr = reinterpret_cast<uint32_t*>(tma_ld_buffers[stage_idx] + tma_offset + kNumBF16PerWarpBytes / 32 * lane_id);
+
+                        // Step 1: Load raw bf16 -> fp32 (no weight yet)
+                        float raw_values[kElemsPerWarp];
+                        decode_raw_bf16<kNumRecvUnrolls>(ld_ptr, raw_values);
+
+                        // Step 2: Compute partial sum(x^2) for this warp's chunk
+                        float local_sq_sum = 0.0f;
+                        #pragma unroll
+                        for (int k = 0; k < kElemsPerWarp; ++ k)
+                            local_sq_sum += raw_values[k] * raw_values[k];
+                        local_sq_sum = warp_reduce_sum_f32(local_sq_sum);
+
+                        // Step 3: Cross-warp reduce via SMEM
+                        if (lane_id == 0)
+                            smem_rms[decode_warp_idx] = local_sq_sum;
+                        asm volatile("bar.sync %0, %1;" :: "r"(rms_barrier_id), "r"(num_reduction_threads));
+
+                        float total_sq_sum = 0.0f;
+                        #pragma unroll
+                        for (int w = 0; w < kMaxDecodeWarps; ++ w)
+                            total_sq_sum += smem_rms[w];
+                        float rms_inv = rsqrtf(total_sq_sum / static_cast<float>(kHidden) + norm_eps);
+
+                        // Sync again before next iteration overwrites smem_rms
+                        asm volatile("bar.sync %0, %1;" :: "r"(rms_barrier_id), "r"(num_reduction_threads));
+
+                        // Step 4: Accumulate: (raw * rms_inv * gamma) * weight
+                        #pragma unroll
+                        for (int k = 0; k < kElemsPerWarp; ++ k)
+                            combined_values[k] += (raw_values[k] * rms_inv * gamma_regs[k]) * topk_weight;
                     } else {
+                        // Original path: no norm, direct weighted accumulation
                         int tma_offset = kNumBF16PerWarpBytes * decode_warp_idx;
                         decode_and_accumulate<kNumRecvUnrolls>(
                             reinterpret_cast<uint32_t*>(tma_ld_buffers[stage_idx] + tma_offset + kNumBF16PerWarpBytes / 32 * lane_id),
@@ -1194,7 +1273,8 @@ void combine_overlappable(void* combined_x,
              bool use_logfmt,
              void* workspace, int num_device_sms,
              cudaStream_t stream, int phases, bool zero_copy,
-             uint32_t* src_signals, uint32_t src_signal_expect_value) {
+             uint32_t* src_signals, uint32_t src_signal_expect_value,
+             const float* norm_weight, float norm_eps) {
     // NOTE reduce combine_send num sm
     if ((phases & LOW_LATENCY_RECV_PHASE) == 0) {
         // TODO let it be configurable
@@ -1218,6 +1298,9 @@ void combine_overlappable(void* combined_x,
     // Online cast cannot use zero-copy
     EP_HOST_ASSERT(not (zero_copy and use_logfmt));
 
+    // Cannot use LogFMT with post-expert norm (would need LogFMT decode before norm)
+    EP_HOST_ASSERT(not (use_logfmt and norm_weight != nullptr) and "LogFMT + post-expert norm not yet supported");
+
     constexpr int kNumStages = 3;
     constexpr int kNumMaxUnrolls = 4;
     constexpr int kMaxNumGroups = 2;
@@ -1227,9 +1310,11 @@ void combine_overlappable(void* combined_x,
     const int num_send_tma_bytes = 32 * sizeof(int4) * kNumMaxUnrolls + 16;
     const int smem_send_size = num_warps * (kNumStages * num_send_tma_bytes + num_meta_bytes);
 
-    // Receive buffer size
+    // Receive buffer size (includes extra SMEM for RMS cross-warp reduction)
     const int num_recv_tma_bytes = 16 + hidden * 2;
-    const int smem_recv_size = kMaxNumGroups * (kNumStages * num_recv_tma_bytes + hidden * 2 + kNumStages * num_meta_bytes * 3);
+    constexpr int kMaxDecodeWarps = 32;  // safe upper bound
+    const int num_rms_shm_bytes = kMaxDecodeWarps * sizeof(float);
+    const int smem_recv_size = kMaxNumGroups * (kNumStages * num_recv_tma_bytes + hidden * 2 + kNumStages * num_meta_bytes * 3 + num_rms_shm_bytes);
 
     // Total requirement
     const int smem_size = max(smem_send_size, smem_recv_size);
@@ -1251,7 +1336,8 @@ LAUNCH_KERNEL(&cfg, combine_func, \
               num_experts, rank, num_ranks, \
               num_warp_groups, num_warps_per_group, \
               phases, zero_copy, \
-              src_signals, src_signal_expect_value); } break
+              src_signals, src_signal_expect_value, \
+              norm_weight, norm_eps); } break
 
     SETUP_LAUNCH_CONFIG(num_sms, num_warps * 32, stream);
     SWITCH_HIDDEN(COMBINE_LAUNCH_CASE);
@@ -1630,7 +1716,8 @@ void combine(void* combined_x,
              bool use_logfmt,
              void* workspace, int num_device_sms,
              cudaStream_t stream, int phases, bool zero_copy,
-             bool overlap, uint32_t* src_signals, uint32_t src_signal_expect_value) {
+             bool overlap, uint32_t* src_signals, uint32_t src_signal_expect_value,
+             const float* norm_weight, float norm_eps) {
     if (overlap) {
         return combine_overlappable(
             combined_x,
@@ -1644,7 +1731,8 @@ void combine(void* combined_x,
             use_logfmt,
             workspace, num_device_sms,
             stream, phases, zero_copy,
-            src_signals, src_signal_expect_value
+            src_signals, src_signal_expect_value,
+            norm_weight, norm_eps
         );
     }
 

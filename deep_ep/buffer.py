@@ -725,7 +725,8 @@ class Buffer:
                             handle: tuple, use_logfmt: bool = False, zero_copy: bool = False, async_finish: bool = False,
                             return_recv_hook: bool = False, out: Optional[torch.Tensor] = None,
                             combine_wait_recv_cost_stats: Optional[torch.Tensor] = None,
-                            overlap: bool = False, src_signals: Optional[torch.Tensor] = None, src_signal_expect_value: int = 0) -> \
+                            overlap: bool = False, src_signals: Optional[torch.Tensor] = None, src_signal_expect_value: int = 0,
+                            norm_weight: Optional[torch.Tensor] = None, norm_eps: float = 1e-5) -> \
             Tuple[torch.Tensor, EventOverlap, Callable]:
         """
         A low-latency implementation for combining tokens (reduce **with weights**) with IBGDA.
@@ -754,6 +755,10 @@ class Buffer:
             combine_wait_recv_cost_stats: a cumulative time spent waiting to receive each token tensor for statistics,
                 which should have shape `[num_ranks, num_ranks]` and be typed as `torch.int64`.
                 This is useful for detecting and pre-cisely localizing slow anomalies.
+            norm_weight: optional `[hidden]` with `torch.float32`, the RMSNorm gamma parameter for per-expert
+                post-normalization. If provided, each expert's output is normalized before weighted accumulation:
+                ``output = sum_k(w_k * RMSNorm(e_k))``. If None, no normalization is applied (original behavior).
+            norm_eps: RMSNorm epsilon for numerical stability. Default: 1e-5.
 
         Returns:
             combined_x: the reduced token tensor, with shape `[num_combined_tokens, hidden]` and type `torch.bfloat16`.
@@ -766,7 +771,8 @@ class Buffer:
                                                                    num_max_dispatch_tokens_per_rank, num_experts,
                                                                    use_logfmt, zero_copy, async_finish, return_recv_hook,
                                                                    out,
-                                                                   overlap, src_signals, src_signal_expect_value)
+                                                                   overlap, src_signals, src_signal_expect_value,
+                                                                   norm_weight, norm_eps)
         tensors_to_record = (x, topk_idx, topk_weights, src_info, layout_range, combined_x)
         return combined_x, EventOverlap(event, tensors_to_record if async_finish else None), hook
 

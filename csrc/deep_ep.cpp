@@ -1401,7 +1401,8 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
                             int num_max_dispatch_tokens_per_rank, int num_experts,
                             bool use_logfmt, bool zero_copy, bool async, bool return_recv_hook,
                             const std::optional<torch::Tensor>& out,
-                            bool overlap, const std::optional<torch::Tensor>& src_signals, uint32_t src_signal_expect_value) {
+                            bool overlap, const std::optional<torch::Tensor>& src_signals, uint32_t src_signal_expect_value,
+                            const std::optional<torch::Tensor>& norm_weight, float norm_eps) {
 #ifndef DISABLE_NVSHMEM
     EP_HOST_ASSERT(low_latency_mode);
 
@@ -1428,7 +1429,14 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
         EP_HOST_ASSERT(combine_wait_recv_cost_stats->size(0) == num_ranks);
     }
 
+    // Validate norm_weight if provided
     auto hidden = static_cast<int>(x.size(2));
+    if (norm_weight.has_value()) {
+        EP_HOST_ASSERT(norm_weight->dim() == 1 and norm_weight->is_contiguous());
+        EP_HOST_ASSERT(norm_weight->size(0) == hidden);
+        EP_HOST_ASSERT(norm_weight->scalar_type() == torch::kFloat32);
+    }
+
     auto num_topk = static_cast<int>(topk_weights.size(1));
     auto num_combined_tokens = static_cast<int>(topk_weights.size(0));
 
@@ -1457,6 +1465,9 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
         combined_x = torch::empty({num_combined_tokens, hidden}, x.options());
     }
 
+    // Norm weight pointer (nullptr if not provided)
+    const float* norm_weight_ptr = norm_weight.has_value() ? norm_weight->data_ptr<float>() : nullptr;
+
     // Kernel launch
     auto next_clean_meta = next_buffer.clean_meta();
     auto launcher = [=](int phases) {
@@ -1472,7 +1483,8 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
                               use_logfmt,
                               workspace, num_device_sms,
                               launch_stream, phases, zero_copy,
-                              overlap, src_signals.has_value() ? src_signals->data_ptr<uint32_t>() : nullptr, src_signal_expect_value);
+                              overlap, src_signals.has_value() ? src_signals->data_ptr<uint32_t>() : nullptr, src_signal_expect_value,
+                              norm_weight_ptr, norm_eps);
     };
     launcher(return_recv_hook ? LOW_LATENCY_SEND_PHASE : (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE));
 
